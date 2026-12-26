@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>vey 管理界面</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">跳至主内容</a>
+  <header class="navbar bg-dark">
+    <span class="brand">vey</span>
+    <button id="sidebar-toggle" class="btn-outline-light icon-button" type="button" aria-controls="sidebar" aria-expanded="true" aria-label="折叠侧栏"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
+    <span id="role" class="role-label text-info" hidden></span>
+    <span id="demo" class="demo-label" hidden>演示模式</span>
+    <div id="actions" class="utility-actions" hidden>
+      <span id="notice" role="status" aria-live="polite"></span>
+      <button id="refresh" type="button" class="btn-outline-light">刷新</button>
+      <button id="apply" type="button" class="btn-primary">保存并应用</button>
+    </div>
+  </header>
+  <div class="wrapper">
+    <aside class="sidebar" id="sidebar">
+      <nav id="navigation" aria-label="vey 管理页面" hidden>
+        <button type="button" data-page="overview" title="概览" aria-current="page"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z"/></svg><span>概览</span></button>
+        <button type="button" data-page="forward" title="中转"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 11 9-8 9 8M5 10v10h14V10m-9 10v-6h4v6"/></svg><span>中转</span></button>
+        <button type="button" data-page="ddns" title="DDNS &amp; WireGuard"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4h16v6H4z M4 14h16v6H4z M7 7h.01M7 17h.01"/></svg><span>DDNS &amp; WireGuard</span></button>
+        <button type="button" data-page="nodes" title="节点管理"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h5m6 0h5M4 12h10m6 0h1M4 19h2m6 0h8M9 3v4m5 3v4m-8 3v4"/></svg><span>节点管理</span></button>
+        <button type="button" data-page="update" title="系统更新"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s7-3 7-10V5l-7-3-7 3v7c0 7 7 10 7 10z m-3-11 2 2 4-4"/></svg><span>系统更新</span></button>
+      </nav>
+      <button id="logout" type="button" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M10 4H4v16h6m-2-8h12m-4-4 4 4-4 4"/></svg><span>注销</span></button>
+    </aside>
+    <main id="main" class="workspace">
+      <section id="login" class="login-box card panel" aria-labelledby="login-title" hidden>
+        <h1 class="panel-head" id="login-title">登录 vey</h1>
+        <form id="login-form" class="login-form">
+          <label for="username">用户名</label>
+          <input id="username" name="username" autocomplete="username" required maxlength="256">
+          <label for="password">密码</label>
+          <input id="password" name="password" type="password" autocomplete="current-password" required maxlength="4096">
+          <button type="submit" class="primary">登录</button>
+          <p id="login-error" class="field-error" role="alert" hidden></p>
+        </form>
+      </section>
+      <div id="dashboard" class="container" hidden>
+        <nav class="breadcrumb" aria-label="当前位置">
+          <button type="button" class="breadcrumb-home">概览</button><span aria-hidden="true">/</span>
+          <h1 id="page-title" aria-current="page">概览</h1>
+        </nav>
+        <div id="content"></div>
+      </div>
+      <p id="startup" class="container startup" role="status">正在读取管理界面…</p>
+    </main>
+  </div>
+</body>
+</html>
