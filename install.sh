@@ -26,14 +26,11 @@ offline=${VEY_OFFLINE_DIR:-}
 base=${VEY_RELEASE_BASE_URL:-https://github.com/stuinx/vey/releases/latest/download}
 mirror=${VEY_MIRROR_PREFIX:-}
 deps=
-command -v nft >/dev/null 2>&1 || deps="$deps nftables"
 if [ -z "$offline" ]; then
     command -v curl >/dev/null 2>&1 || deps="$deps curl"
+    [ -s /etc/ssl/certs/ca-certificates.crt ] || deps="$deps ca-certificates"
 fi
-[ -s /etc/ssl/certs/ca-certificates.crt ] || deps="$deps ca-certificates"
-if [ -n "$deps" ] && [ -n "$offline" ]; then
-    printf '%s\n' "vey v2: install missing runtime packages from local media:$deps" >&2
-elif [ -n "$deps" ]; then
+if [ -n "$deps" ]; then
     [ "$(id -u)" -eq 0 ] || fail "run as root to install the required runtime packages"
     case $ID in
         debian) apt-get update && apt-get install -y --no-install-recommends $deps ;;
@@ -82,3 +79,8 @@ magic=$(od -An -tx1 -N4 "$stage/vey" | tr -d ' \n')
 [ ! -d "$dest/vey" ] || fail "installation target is a directory"
 chmod 0755 "$stage/vey" && mv -f "$stage/vey" "$dest/vey" || fail "cannot replace vey"
 printf '%s\n' "Installed vey at $dest/vey"
+rm -rf "$stage"
+trap - EXIT
+if [ -z "${VEY_NO_MENU:-}" ] && [ -r /dev/tty ] && [ -w /dev/tty ] && ( : </dev/tty ) 2>/dev/null; then
+    exec "$dest/vey" </dev/tty >/dev/tty 2>&1
+fi

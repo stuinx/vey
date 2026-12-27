@@ -13,15 +13,20 @@ vey 是面向 Debian 和 Alpine 的网络网关控制面。CLI、终端菜单、
 
 ## 快速安装
 
-在 Debian 或 Alpine（amd64 / arm64）上，从项目目录运行：
+在 Debian 或 Alpine（amd64 / arm64）上，任选一条命令安装：
 
 ```sh
-sudo sh ./install.sh
-vey version
-vey install client --help
+curl -fsSL https://raw.githubusercontent.com/stuinx/vey/main/install.sh | sudo sh
+curl -fsSL https://raw.githubusercontent.com/stuinx/vey/main/i | sudo sh
+curl -fsSL https://raw.githubusercontent.com/stuinx/vey/main/i | sudo env VEY_MIRROR_PREFIX=https://mirror.example sh
+curl -fsSL https://raw.githubusercontent.com/stuinx/vey/main/i | sudo env VEY_NO_MENU=1 sh
 ```
 
-安装脚本从 `stuinx/vey` Releases 下载并校验 Linux 二进制，默认安装到 `/usr/local/bin/vey`。离线安装时用 `VEY_OFFLINE_DIR` 指定二进制及其 `.sha256` 文件所在目录。按目标选择一条角色初始化命令；应用配置前需准备该角色所需的系统组件及证书。
+脚本校验 Releases 中的二进制并安装到 `/usr/local/bin/vey`，有控制终端时自动打开菜单。设置 `VEY_NO_MENU=1` 可跳过菜单。已检出项目时，也可运行 `sudo sh ./install.sh` 或 `sudo ./i`。
+
+`VEY_MIRROR_PREFIX` 是发行文件的镜像前缀。通过脚本启动菜单时，该设置也供角色依赖引导使用。`VEY_OFFLINE_DIR` 用于指定 vey 二进制及其 `.sha256`、角色所需的 Xray 或 mosdns 发行文件目录。Xray 需配套 `.dgst`。缺少系统包时，角色引导仍使用系统包管理器。
+
+也可以直接执行角色初始化命令。vey 会安装该角色缺少的运行组件。
 
 ```sh
 sudo vey install server --domain server.example.com --cert fullchain.pem --key privkey.pem
@@ -39,6 +44,7 @@ sudo vey install relay --engine auto
 | `vey node list` / `vey node use <tag>` | 查看和切换代理节点。 |
 | `vey rules update` / `vey update` | 更新规则或 vey 二进制。 |
 | `vey ui enable` / `vey ui status` | 启用 Web UI 或查看其状态。 |
+| `sudo vey uninstall --keep-ssl` | 确认后移除部署并保留证书目录。自动化执行时加 `--yes`。 |
 
 ## Web UI 与架构
 

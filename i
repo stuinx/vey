@@ -1,0 +1,86 @@
+#!/bin/sh
+set -eu
+
+fail() {
+    printf '%s\n' "vey v2: $1" >&2
+    exit 1
+}
+
+[ -r /etc/os-release ] || fail "Debian or Alpine is required"
+# shellcheck disable=SC1091
+. /etc/os-release
+case ${ID:-} in
+    debian|alpine) ;;
+    *) fail "Debian or Alpine is required" ;;
+esac
+
+case $(uname -m) in
+    x86_64|amd64) arch=amd64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    *) fail "supported architectures are amd64 and arm64" ;;
+esac
+
+dest=${VEY_INSTALL_DIR:-/usr/local/bin}
+name=vey-linux-$arch
+offline=${VEY_OFFLINE_DIR:-}
+base=${VEY_RELEASE_BASE_URL:-https://github.com/stuinx/vey/releases/latest/download}
+mirror=${VEY_MIRROR_PREFIX:-}
+deps=
+if [ -z "$offline" ]; then
+    command -v curl >/dev/null 2>&1 || deps="$deps curl"
+    [ -s /etc/ssl/certs/ca-certificates.crt ] || deps="$deps ca-certificates"
+fi
+if [ -n "$deps" ]; then
+    [ "$(id -u)" -eq 0 ] || fail "run as root to install the required runtime packages"
+    case $ID in
+        debian) apt-get update && apt-get install -y --no-install-recommends $deps ;;
+        alpine) apk add --no-cache $deps ;;
+    esac || fail "runtime package installation failed"
+fi
+
+umask 077
+mkdir -p "$dest" || fail "cannot create installation directory"
+stage=$(mktemp -d "$dest/.vey-install.XXXXXXXX") || fail "cannot create installation staging directory"
+trap 'rm -rf "$stage"' EXIT
+trap 'exit 130' INT TERM HUP
+
+fetch() {
+    url=${base%/}/$1
+    if [ -n "$mirror" ]; then
+        curl --fail --silent --show-error --location --connect-timeout 15 --max-time 120 \
+            --proto '=https' --proto-redir '=https' --output "$2" "${mirror%/}/$url" && return
+    fi
+    curl --fail --silent --show-error --location --connect-timeout 15 --max-time 120 \
+        --proto '=https' --proto-redir '=https' --output "$2" "$url"
+}
+
+if [ -n "$offline" ]; then
+    cp "$offline/$name" "$stage/vey" && cp "$offline/$name.sha256" "$stage/checksum" ||
+        fail "offline executable and its .sha256 file are required"
+else
+    fetch "$name" "$stage/vey" && fetch "$name.sha256" "$stage/checksum" ||
+        fail "release download failed"
+fi
+
+[ -s "$stage/vey" ] || fail "empty executable"
+expected=$(awk -v name="$name" '
+    NF {
+        sub(/\r$/, "")
+        if (++lines != 1 || NF > 2 || length($1) != 64 || $1 ~ /[^0-9A-Fa-f]/) exit 1
+        if (NF == 2 && $2 != name && $2 != "*" name) exit 1
+        digest = tolower($1)
+    }
+    END { if (lines != 1 || !digest) exit 1; print digest }
+' "$stage/checksum") || fail "malformed release checksum"
+actual=$(sha256sum < "$stage/vey") || fail "cannot verify executable SHA256"
+[ "${actual%% *}" = "$expected" ] || fail "executable SHA256 does not match"
+magic=$(od -An -tx1 -N4 "$stage/vey" | tr -d ' \n')
+[ "$magic" = 7f454c46 ] || fail "release is not a Linux ELF executable"
+[ ! -d "$dest/vey" ] || fail "installation target is a directory"
+chmod 0755 "$stage/vey" && mv -f "$stage/vey" "$dest/vey" || fail "cannot replace vey"
+printf '%s\n' "Installed vey at $dest/vey"
+rm -rf "$stage"
+trap - EXIT
+if [ -z "${VEY_NO_MENU:-}" ] && [ -r /dev/tty ] && [ -w /dev/tty ] && ( : </dev/tty ) 2>/dev/null; then
+    exec "$dest/vey" </dev/tty >/dev/tty 2>&1
+fi

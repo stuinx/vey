@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/stuinx/vey/internal/bootstrap"
 	"github.com/stuinx/vey/internal/cert"
 	"github.com/stuinx/vey/internal/ddns"
 	"github.com/stuinx/vey/internal/render"
@@ -21,10 +22,12 @@ import (
 	"github.com/stuinx/vey/internal/txn"
 )
 
+type Options = render.Options
+
 type App struct {
 	KeyGen         func() (privateKey, publicKey string, err error)
 	Reboot         func(context.Context) error
-	Opts           render.Options
+	Opts           Options
 	Txn            txn.Manager
 	Runner         svc.Runner
 	Version        string
@@ -44,18 +47,6 @@ func NewDefault(version string) *App {
 		opts.NginxConfPath = "/etc/nginx/http.d/nginx-vey.conf"
 		runner = svc.OpenRCRunner{}
 	}
-	if p, err := exec.LookPath("nft"); err == nil {
-		opts.NFTPath = p
-	}
-	if p, err := exec.LookPath("ip"); err == nil {
-		opts.IPPath = p
-	}
-	if p, err := exec.LookPath("sysctl"); err == nil {
-		opts.SysctlPath = p
-	}
-	_, err := exec.LookPath(opts.NFTPath)
-	available := err == nil
-	opts.RelayNFTAvailable = &available
 	return &App{
 		Opts: opts, Version: version, Runner: runner,
 		Txn: txn.Manager{StatePath: opts.StatePath, StatePrevPath: filepath.Join(opts.EtcDir, "state.prev.json"),
@@ -94,16 +85,60 @@ func (a *App) InstallClient(ctx context.Context, req InstallClientRequest) error
 }
 
 func (a *App) install(ctx context.Context, candidate *state.State) error {
+	return a.installDeployment(ctx, candidate, func() ([]txn.Target, error) {
+		if candidate.Role == "client" {
+			return a.ensureUISelfSignedTargets(candidate)
+		}
+		if cfg := candidate.ActiveCertificate(); cfg != nil && cfg.CertFile != "" && cfg.KeyFile != "" {
+			dstChain, dstKey := a.certPaths(state.CertConfig{})
+			if filepath.Clean(cfg.CertFile) != filepath.Clean(dstChain) || filepath.Clean(cfg.KeyFile) != filepath.Clean(dstKey) {
+				chain, key, err := cert.ReadPair(cfg.CertFile, cfg.KeyFile)
+				if err != nil {
+					return nil, err
+				}
+				cfg.CertFile, cfg.KeyFile = dstChain, dstKey
+				return []txn.Target{
+					{Path: dstChain, Content: chain, Mode: 0644},
+					{Path: dstKey, Content: key, Mode: 0600},
+				}, nil
+			}
+		}
+		return nil, nil
+	})
+}
+
+func (a *App) installDeployment(ctx context.Context, candidate *state.State, prepare func() ([]txn.Target, error)) error {
 	return a.change(ctx, func(previous *state.State) (*state.State, []txn.Target, error) {
 		if previous != nil {
 			return nil, nil, errors.New("state is already initialized")
 		}
-		if candidate.Role == "client" {
-			targets, err := a.ensureUISelfSignedTargets(candidate)
-			return candidate, targets, err
+		targets, err := prepare()
+		if err != nil {
+			return nil, nil, err
 		}
-		return candidate, nil, nil
+		if err := candidate.Validate(); err != nil {
+			return nil, nil, err
+		}
+		if err := a.ensureRuntime(ctx, candidate); err != nil {
+			return nil, nil, err
+		}
+		return candidate, targets, nil
 	}, true)
+}
+
+func (a *App) ensureRuntime(ctx context.Context, st *state.State) error {
+	if a.Opts.SkipBootstrap {
+		return nil
+	}
+	opts := bootstrap.Options{Out: os.Stderr, NoDoH: st.DNS != nil && st.DNS.Mode == "none"}
+	if a.Opts.XrayPath != "" {
+		opts.BinDir = filepath.Dir(a.Opts.XrayPath)
+	}
+	if st.Relay != nil {
+		opts.RelayEngine = st.Relay.Engine
+		opts.RelayRproxyS = st.Relay.RproxyS != nil && st.Relay.RproxyS.Enabled
+	}
+	return bootstrap.EnsureRole(ctx, st.Role, opts)
 }
 
 func (a *App) Apply(ctx context.Context) error {
@@ -151,7 +186,7 @@ func (a *App) change(ctx context.Context, change changeFunc, deploy bool) error 
 			if !deploy {
 				return extra, nil
 			}
-			files, err := a.render(candidate, opts, extra)
+			files, err := a.render(candidate, a.options(), extra)
 			if err != nil {
 				detail = errors.New("prepare configuration: " + publicText(candidate)(err.Error()))
 				return nil, detail
@@ -248,6 +283,7 @@ func (a *App) change(ctx context.Context, change changeFunc, deploy bool) error 
 
 func (a *App) options() render.Options {
 	opts := a.Opts
+	defaults := render.DefaultOptions()
 	if opts.EtcDir == "" {
 		opts.EtcDir = filepath.Dir(a.Txn.StatePath)
 	}
@@ -255,10 +291,37 @@ func (a *App) options() render.Options {
 		opts.RulesDir = filepath.Join(opts.EtcDir, "rules")
 	}
 	if opts.SystemdDir == "" {
-		opts.SystemdDir = render.DefaultOptions().SystemdDir
+		opts.SystemdDir = defaults.SystemdDir
 	}
 	if opts.OpenRCDir == "" {
-		opts.OpenRCDir = render.DefaultOptions().OpenRCDir
+		opts.OpenRCDir = defaults.OpenRCDir
+	}
+	if !opts.SkipBootstrap {
+		for _, entry := range []struct {
+			path            *string
+			def, executable string
+		}{
+			{&opts.NFTPath, defaults.NFTPath, "nft"}, {&opts.IPPath, defaults.IPPath, "ip"},
+			{&opts.SysctlPath, defaults.SysctlPath, "sysctl"}, {&opts.TCPath, defaults.TCPath, "tc"},
+			{&opts.XrayPath, defaults.XrayPath, "xray"}, {&opts.MosdnsPath, defaults.MosdnsPath, "mosdns"},
+		} {
+			if *entry.path == "" || *entry.path == entry.def {
+				if _, err := exec.LookPath(entry.def); err == nil {
+					*entry.path = entry.def
+				} else if path, err := exec.LookPath(entry.executable); err == nil && filepath.IsAbs(path) {
+					*entry.path = path
+				}
+			}
+		}
+		if opts.RelayNFTAvailable == nil {
+			path := opts.NFTPath
+			if path == "" {
+				path = defaults.NFTPath
+			}
+			_, err := exec.LookPath(path)
+			available := err == nil
+			opts.RelayNFTAvailable = &available
+		}
 	}
 	opts.StatePath = a.Txn.StatePath
 	return opts
@@ -504,7 +567,7 @@ func (a *App) reconcileUI(ctx context.Context, next state.UIConfig, wasEnabled, 
 func (a *App) load() (*state.State, error) {
 	st, err := state.Load(a.Txn.StatePath)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, errors.New("state is not initialized")
+		return nil, fmt.Errorf("state is not initialized: %w", os.ErrNotExist)
 	}
 	if err != nil {
 		return nil, errors.New("cannot read valid Schema v2 state")

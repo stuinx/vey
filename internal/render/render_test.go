@@ -53,12 +53,13 @@ func includes(t *testing.T, content []byte, fragments ...string) {
 
 func TestServerRender(t *testing.T) {
 	st := serverFixture()
-	paths, err := RenderServer(st, Options{RunDir: "/run/custom"})
+	unboundDefault := filepath.Join(t.TempDir(), "unbound")
+	paths, err := RenderServer(st, Options{RunDir: "/run/custom", UnboundDefaultPath: unboundDefault})
 	if err != nil {
 		t.Fatal(err)
 	}
 	targets := targetMap(t, paths)
-	if len(targets) != 6 || targets["xray-server.json"].Mode != 0600 || targets["nginx-vey.conf"].Mode != 0644 {
+	if len(targets) != 7 || targets["xray-server.json"].Mode != 0600 || targets["nginx-vey.conf"].Mode != 0644 {
 		t.Fatalf("wrong server target count or modes")
 	}
 	for name, file := range targets {
@@ -75,6 +76,13 @@ func TestServerRender(t *testing.T) {
 		"grpc_pass grpc://unix:/run/custom/xray-xhttp.sock;", "location = /dq", "proxy_pass http://127.0.0.1:1053", "root /var/www/vey")
 	includes(t, targets["vey-xray.service"].Content, "RuntimeDirectory=custom\nRuntimeDirectoryMode=0755\n")
 	includes(t, targets["unbound-vey.conf"].Content, "interface: 127.0.0.1", "port: 5353", "qname-minimisation: yes", "prefetch: yes")
+	if target := targets["unbound"]; target.Path != unboundDefault || target.Mode != 0644 ||
+		string(target.Content) != "# Managed by vey: unbound listens on 127.0.0.1:5353 for DoH only.\nRESOLVCONF=false\n" {
+		t.Error("incorrect Unbound resolvconf defaults")
+	}
+	if DefaultOptions().UnboundDefaultPath != "/etc/default/unbound" {
+		t.Error("incorrect default path for Debian Unbound defaults")
+	}
 	includes(t, targets["vey-doh-bridge.service"].Content, "127.0.0.1:5353", "Requires=unbound.service")
 }
 
@@ -88,13 +96,16 @@ func TestServerFeatures(t *testing.T) {
 	st.Server.Cert = state.CertConfig{CertFile: "/etc/vey/ssl/fullchain.pem", KeyFile: "/etc/vey/ssl/privkey.pem", TokenFile: "/etc/vey/ssl/cf-token"}
 	st.DDNS = &state.DDNSConfig{Enabled: true, Domain: "server.example", IntervalMin: 8}
 	st.AutoUpdate = &state.AutoUpdateConfig{Enabled: true, BinaryCron: "20 04 * * 0"}
-	files, err := RenderServer(st, Options{})
+	files, err := RenderServer(st, Options{UnboundDefaultPath: filepath.Join(t.TempDir(), "unbound")})
 	if err != nil {
 		t.Fatal(err)
 	}
 	targets := targetMap(t, files)
 	if _, ok := targets["unbound-vey.conf"]; ok || strings.Contains(string(targets["nginx-vey.conf"].Content), "[::]:") {
 		t.Fatal("unexpected Unbound output or IPv6 listener")
+	}
+	if _, ok := targets["unbound"]; ok {
+		t.Fatal("unexpected Unbound defaults with upstream DNS")
 	}
 	includes(t, targets["nginx-vey.conf"].Content, "listen 443 ssl;", "http2 on;")
 	includes(t, targets["xray-server.json"].Content, `"protocol": "wireguard"`, `"outboundTag": "warp"`, `"protocol": "dokodemo-door"`)
@@ -109,7 +120,8 @@ func TestServerFeatures(t *testing.T) {
 func TestRenderServerOpenRC(t *testing.T) {
 	st := serverFixture()
 	st.DDNS = &state.DDNSConfig{Enabled: true, Domain: "server.example", IntervalMin: 8}
-	paths, err := RenderServer(st, Options{InitSystem: "openrc", RunDir: "/run/vey"})
+	unboundDefault := filepath.Join(t.TempDir(), "unbound")
+	paths, err := RenderServer(st, Options{InitSystem: "openrc", RunDir: "/run/vey", UnboundDefaultPath: unboundDefault})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,6 +134,9 @@ func TestRenderServerOpenRC(t *testing.T) {
 	}
 	if _, ok := byPath["/etc/nginx/http.d/nginx-vey.conf"]; !ok {
 		t.Fatal("missing /etc/nginx/http.d/nginx-vey.conf")
+	}
+	if _, ok := byPath[unboundDefault]; ok {
+		t.Fatal("unexpected Debian Unbound defaults on OpenRC")
 	}
 	xray, ok := byPath["/etc/init.d/vey-xray"]
 	if !ok || xray.Mode != 0755 {
@@ -144,7 +159,8 @@ func TestRenderServerNoDoHAndRproxyS(t *testing.T) {
 		UUID: "12345678-1234-4123-8123-123456789abc", Security: "tls",
 		Mappings: []state.RproxyServerMapping{{Name: "home-web", ExtPort: 33335, Proto: "tcp"}},
 	}
-	paths, err := RenderServer(st, Options{InitSystem: "openrc", RunDir: "/run/vey"})
+	unboundDefault := filepath.Join(t.TempDir(), "unbound")
+	paths, err := RenderServer(st, Options{InitSystem: "systemd", RunDir: "/run/vey", UnboundDefaultPath: unboundDefault})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,13 +168,16 @@ func TestRenderServerNoDoHAndRproxyS(t *testing.T) {
 	for _, p := range paths {
 		byPath[p.Path] = p
 	}
-	if _, ok := byPath["/etc/nginx/http.d/nginx-vey.conf"]; ok {
+	if _, ok := byPath["/etc/nginx/conf.d/nginx-vey.conf"]; ok {
 		t.Fatal("unexpected nginx config when dns.mode=none")
 	}
 	if _, ok := byPath["/etc/unbound/unbound.conf.d/unbound-vey.conf"]; ok {
 		t.Fatal("unexpected unbound config when dns.mode=none")
 	}
-	if _, ok := byPath["/etc/init.d/vey-doh-bridge"]; ok {
+	if _, ok := byPath[unboundDefault]; ok {
+		t.Fatal("unexpected Unbound defaults when dns.mode=none")
+	}
+	if _, ok := byPath["/etc/systemd/system/vey-doh-bridge.service"]; ok {
 		t.Fatal("unexpected vey-doh-bridge service when dns.mode=none")
 	}
 	includes(t, byPath["/etc/vey/xray-server.json"].Content,
@@ -371,7 +390,7 @@ func TestClientFeatures(t *testing.T) {
 func TestRenderRejectsInjectionAndConflicts(t *testing.T) {
 	st := serverFixture()
 	st.Server.Path = "/tunnel;include"
-	if _, err := RenderServer(st, Options{}); err == nil {
+	if _, err := RenderServer(st, Options{UnboundDefaultPath: filepath.Join(t.TempDir(), "unbound")}); err == nil {
 		t.Fatal("accepted unsafe nginx path")
 	}
 	client := clientFixture()

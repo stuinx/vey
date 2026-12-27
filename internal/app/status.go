@@ -41,6 +41,8 @@ type NodeSummary struct {
 
 type ServerStatus struct {
 	Domain   string `json:"domain"`
+	Path     string `json:"-"`
+	DoHPath  string `json:"-"`
 	Port     int    `json:"port"`
 	Users    int    `json:"users"`
 	Forwards int    `json:"forwards"`
@@ -52,6 +54,7 @@ type ServerStatus struct {
 
 type LandingStatus struct {
 	Domain     string `json:"domain"`
+	Path       string `json:"-"`
 	ListenPort int    `json:"listenPort"`
 	TCPPort    int    `json:"tcpPort"`
 	Users      int    `json:"users"`
@@ -152,17 +155,24 @@ func (a *App) Status(ctx context.Context) (*StatusReport, error) {
 	}
 	if s := st.Server; s != nil {
 		mode := "unbound"
+		dohPath := "/dq"
 		if st.DNS != nil && st.DNS.Mode != "" {
 			mode = st.DNS.Mode
 		}
-		report.Server = &ServerStatus{Domain: redact(s.Domain), Port: s.Port, Users: len(s.Users),
-			Forwards: len(s.Forwards), WARP: s.Warp != nil && s.Warp.Enabled, DoHMode: mode}
+		if st.DNS != nil && st.DNS.DoHPath != "" {
+			dohPath = st.DNS.DoHPath
+		}
+		if mode == "none" {
+			dohPath = ""
+		}
+		report.Server = &ServerStatus{Domain: redact(s.Domain), Path: redact(s.Path), Port: s.Port, Users: len(s.Users),
+			Forwards: len(s.Forwards), WARP: s.Warp != nil && s.Warp.Enabled, DoHMode: mode, DoHPath: redact(dohPath)}
 		if r := s.RproxyS; r != nil {
 			report.Server.RproxyS, report.Server.Mappings = r.Enabled, len(r.Mappings)
 		}
 	}
 	if l := st.Landing; l != nil {
-		report.Landing = &LandingStatus{Domain: redact(l.Domain), ListenPort: l.EffectiveListenPort(),
+		report.Landing = &LandingStatus{Domain: redact(l.Domain), Path: redact(l.Path), ListenPort: l.EffectiveListenPort(),
 			TCPPort: l.TCPPort, Users: len(l.Users), WARP: l.Warp != nil && l.Warp.Enabled}
 	}
 	if r := st.Relay; r != nil {

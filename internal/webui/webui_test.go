@@ -61,9 +61,10 @@ func webFixture(t *testing.T, withAuth bool) (*app.App, *state.State, *runner) {
 		t.Fatal(err)
 	}
 	r := &runner{}
-	a := &app.App{Version: "web-test", Runner: r, Opts: render.Options{EtcDir: dir + "/etc",
+	a := &app.App{Version: "web-test", Runner: r, Opts: render.Options{SkipBootstrap: true, EtcDir: dir + "/etc",
 		SystemdDir: dir + "/systemd", SysctlDir: dir + "/sysctl", RulesDir: dir + "/rules",
-		NginxConfPath: dir + "/nginx.conf", NginxSiteDir: dir + "/www", UnboundConfPath: dir + "/unbound.conf"},
+		NginxConfPath: dir + "/nginx.conf", NginxSiteDir: dir + "/www", UnboundConfPath: dir + "/unbound.conf",
+		UnboundDefaultPath: dir + "/unbound"},
 		Txn: txn.Manager{StatePath: dir + "/state.json", StatePrevPath: dir + "/state.prev.json",
 			TxnDir: dir + "/txn", LockPath: dir + "/txn/lock"},
 		Dialer: func(_ context.Context, addr string) (net.Conn, error) {

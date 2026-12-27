@@ -99,7 +99,7 @@ func pad(value string, width int) string {
 type session struct {
 	ctx   context.Context
 	app   *app.App
-	in    *bufio.Scanner
+	in    *bufio.Reader
 	input io.Reader
 	out   io.Writer
 	tty   bool
@@ -107,13 +107,15 @@ type session struct {
 }
 
 var errBack = errors.New("return to menu")
+var errUninstalled = errors.New("deployment removed")
+
+func newSession(ctx context.Context, a *app.App, in io.Reader, out io.Writer, isTTY bool) *session {
+	return &session{ctx: ctx, app: a, in: bufio.NewReaderSize(in, 128<<10), input: in, out: out, tty: isTTY,
+		color: isTTY && os.Getenv("NO_COLOR") == "" || os.Getenv("VEY_FORCE_COLOR") == "1"}
+}
 
 func Run(ctx context.Context, a *app.App, in io.Reader, out io.Writer, isTTY bool) error {
-	scanner := bufio.NewScanner(in)
-	scanner.Buffer(make([]byte, 1024), 128<<10)
-	s := &session{ctx: ctx, app: a, in: scanner, input: in, out: out, tty: isTTY,
-		color: isTTY && os.Getenv("NO_COLOR") == "" || os.Getenv("VEY_FORCE_COLOR") == "1"}
-	err := s.main()
+	err := newSession(ctx, a, in, out, isTTY).main()
 	if errors.Is(err, io.EOF) || errors.Is(err, errBack) {
 		return nil
 	}
@@ -123,6 +125,12 @@ func Run(ctx context.Context, a *app.App, in io.Reader, out io.Writer, isTTY boo
 func (s *session) main() error {
 	for {
 		report, err := s.app.Status(s.ctx)
+		if errors.Is(err, os.ErrNotExist) {
+			if err := s.setupMenu(); err != nil {
+				return err
+			}
+			continue
+		}
 		if err != nil {
 			return err
 		}
@@ -136,6 +144,9 @@ func (s *session) main() error {
 			fmt.Fprintln(s.out, "3) 用户管理")
 		} else if report.Role == "relay" {
 			fmt.Fprintln(s.out, "4) 转发管理")
+		}
+		if report.Server != nil || report.Landing != nil {
+			fmt.Fprintln(s.out, "7) 节点信息")
 		}
 		fmt.Fprintln(s.out, "5) 证书管理  6) 系统功能  0) 退出")
 		choice, err := s.ask("请选择", false)
@@ -163,17 +174,35 @@ func (s *session) main() error {
 			action = s.certificates()
 		case "6":
 			action = s.features()
+		case "7":
+			if report.Server != nil || report.Landing != nil {
+				printNodeInfo(s.out, report)
+			} else {
+				fmt.Fprintln(s.out, "无效选项")
+			}
 		default:
 			fmt.Fprintln(s.out, "无效选项")
 		}
 		if errors.Is(action, io.EOF) {
 			return action
 		}
+		if errors.Is(action, errUninstalled) {
+			continue
+		}
 		s.showError(action)
 	}
 }
 
 func (s *session) ask(label string, secret bool) (string, error) {
+	value, err := s.readLine(label, secret)
+	value = strings.TrimSpace(value)
+	if err == nil && (value == "0" || strings.EqualFold(value, "q")) {
+		return "", errBack
+	}
+	return value, err
+}
+
+func (s *session) readLine(label string, secret bool) (string, error) {
 	if err := s.ctx.Err(); err != nil {
 		return "", err
 	}
@@ -184,26 +213,35 @@ func (s *session) ask(label string, secret bool) (string, error) {
 			restore = disableEcho(f)
 		}
 	}
-	ok := s.in.Scan()
 	if restore != nil {
-		restore()
-		fmt.Fprintln(s.out)
+		defer func() {
+			restore()
+			fmt.Fprintln(s.out)
+		}()
 	}
-	if !ok {
-		if err := s.in.Err(); err != nil {
-			return "", errors.New("无法读取菜单输入")
-		}
-		return "", io.EOF
+	if secret {
+		return ReadSecret(s.in, false)
 	}
-	value := strings.TrimSpace(s.in.Text())
-	if value == "0" || strings.EqualFold(value, "q") {
-		return "", errBack
+	line, err := readBufferedLine(s.in)
+	return strings.TrimSpace(line), err
+}
+
+func readBufferedLine(in *bufio.Reader) (string, error) {
+	line, err := in.ReadSlice('\n')
+	if errors.Is(err, io.EOF) && len(line) != 0 {
+		err = nil
 	}
-	return value, nil
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", errors.New("无法读取菜单输入")
+	}
+	return strings.TrimSuffix(strings.TrimSuffix(string(line), "\n"), "\r"), err
 }
 
 // ReadSecret reads one password line, suppressing terminal echo when available.
 func ReadSecret(in io.Reader, tty bool) (string, error) {
+	if buffered, ok := in.(*bufio.Reader); ok {
+		return readBufferedLine(buffered)
+	}
 	if f, ok := in.(*os.File); ok && tty {
 		if restore := disableEcho(f); restore != nil {
 			defer restore()
@@ -278,7 +316,7 @@ func (s *session) submenu(title string, items ...item) error {
 			continue
 		}
 		err = items[n-1].run()
-		if errors.Is(err, io.EOF) {
+		if errors.Is(err, io.EOF) || errors.Is(err, errUninstalled) {
 			return err
 		}
 		s.showError(err)
@@ -524,14 +562,26 @@ func (s *session) features() error {
 			_, err = s.app.RulesUpdate(s.ctx, updater.RulesOptions{OfflineDir: dir}, false)
 			return err
 		}},
-		item{"更新 vey", func() error {
-			fields, err := s.form("离线二进制路径（留空从发布地址下载）", "SHA256（留空读取校验文件）")
-			if err != nil {
+		item{"更新 vey", s.updateBinary},
+		item{"卸载 vey", func() error {
+			yes, err := s.confirm("确认卸载 vey？", false)
+			if err != nil || !yes {
 				return err
 			}
-			_, err = s.app.BinaryUpdate(s.ctx, updater.BinaryOptions{FilePath: fields[0], SHA256: fields[1]})
-			return err
+			if err := s.uninstallDeployment(); err != nil {
+				return err
+			}
+			return errUninstalled
 		}})
+}
+
+func (s *session) updateBinary() error {
+	fields, err := s.form("离线二进制路径（留空从发布地址下载）", "SHA256（留空读取校验文件）")
+	if err != nil {
+		return err
+	}
+	_, err = s.app.BinaryUpdate(s.ctx, updater.BinaryOptions{FilePath: fields[0], SHA256: fields[1]})
+	return err
 }
 
 func (s *session) certificates() error {

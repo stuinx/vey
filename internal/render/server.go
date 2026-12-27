@@ -216,6 +216,10 @@ func RenderServer(st *state.State, opts Options) ([]txn.Target, error) {
     msg-cache-size: 16m
     rrset-cache-size: 32m
 `, ipv6)))
+		if !opts.isOpenRC() {
+			targets = append(targets, file(opts.UnboundDefaultPath,
+				"# Managed by vey: unbound listens on 127.0.0.1:5353 for DoH only.\nRESOLVCONF=false\n"))
+		}
 	}
 	if !dohDisabled {
 		dohSvc := opts.service("doh-bridge", dnsDependency,

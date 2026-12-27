@@ -60,6 +60,9 @@ func (SystemdRunner) Disable(ctx context.Context, name string) error {
 func (SystemdRunner) Restart(ctx context.Context, name string) error {
 	return invoke(ctx, "systemctl", "restart", "--", name)
 }
+func (SystemdRunner) Reload(ctx context.Context, name string) error {
+	return invoke(ctx, "systemctl", "reload", "--", name)
+}
 func (SystemdRunner) Stop(ctx context.Context, name string) error {
 	err := invoke(ctx, "systemctl", "stop", "--", name)
 	if err != nil && missingUnit(ctx, name) {
@@ -121,6 +124,9 @@ func (OpenRCRunner) Restart(ctx context.Context, name string) error {
 		return nil
 	}
 	return invoke(ctx, "rc-service", "--", openRCName(name), "restart")
+}
+func (OpenRCRunner) Reload(ctx context.Context, name string) error {
+	return invoke(ctx, "rc-service", "--", openRCName(name), "reload")
 }
 func (OpenRCRunner) Stop(ctx context.Context, name string) error {
 	if strings.HasSuffix(name, ".timer") {

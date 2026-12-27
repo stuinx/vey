@@ -42,30 +42,35 @@ func (a *App) InstallLanding(ctx context.Context, req InstallLandingRequest) err
 		}
 		c.Users = append(c.Users, state.User{ID: req.User, UUID: req.UUID})
 	}
-	return a.change(ctx, func(current *state.State) (*state.State, []txn.Target, error) {
-		if current != nil {
-			return nil, nil, errors.New("state is already initialized")
+	if req.Certificate == (CertImportRequest{}) && c.Cert.CertFile != "" && c.Cert.KeyFile != "" {
+		dstChain, dstKey := a.certPaths(state.CertConfig{})
+		if filepath.Clean(c.Cert.CertFile) != filepath.Clean(dstChain) || filepath.Clean(c.Cert.KeyFile) != filepath.Clean(dstKey) {
+			req.Certificate = CertImportRequest{CertPath: c.Cert.CertFile, KeyPath: c.Cert.KeyFile}
 		}
-		targets, err := a.installRoleCertificate(&c.Cert, "", req.Certificate)
-		if err != nil {
-			return nil, nil, err
-		}
-		return &state.State{SchemaVersion: 2, Role: "landing", IPv6: req.IPv6, Landing: &c}, targets, nil
-	}, true)
+	}
+	candidate := &state.State{SchemaVersion: 2, Role: "landing", IPv6: req.IPv6, Landing: &c}
+	return a.installDeployment(ctx, candidate, func() ([]txn.Target, error) {
+		return a.installRoleCertificate(&c.Cert, "", req.Certificate)
+	})
 }
 
 func (a *App) InstallRelay(ctx context.Context, req InstallRelayRequest) error {
 	candidate := &state.State{SchemaVersion: 2, Role: "relay", IPv6: req.IPv6, Relay: &req.Config}
-	if r := req.Config.RproxyS; r != nil && r.Enabled && r.EffectiveSecurity() == "tls" {
+	if r := req.Config.RproxyS; r != nil && r.Enabled {
 		config := *r
 		req.Config.RproxyS = &config
-		return a.change(ctx, func(current *state.State) (*state.State, []txn.Target, error) {
-			if current != nil {
-				return nil, nil, errors.New("state is already initialized")
+		if config.UUID == "" {
+			var err error
+			config.UUID, err = randomUUID()
+			if err != nil {
+				return err
 			}
-			targets, err := a.installRoleCertificate(&config.Cert, "rproxy-", req.Certificate)
-			return candidate, targets, err
-		}, true)
+		}
+		if config.EffectiveSecurity() == "tls" {
+			return a.installDeployment(ctx, candidate, func() ([]txn.Target, error) {
+				return a.installRoleCertificate(&config.Cert, "rproxy-", req.Certificate)
+			})
+		}
 	}
 	if req.Certificate != (CertImportRequest{}) {
 		return errors.New("certificate import requires enabled RproxyS with TLS")
@@ -169,6 +174,11 @@ func (a *App) RproxyServerEnable(ctx context.Context, req RproxyServerEnableRequ
 		*slot = r
 		if err := st.Validate(); err != nil {
 			return nil, nil, err
+		}
+		if st.Relay != nil {
+			if err := a.ensureRuntime(ctx, st); err != nil {
+				return nil, nil, err
+			}
 		}
 		if r.EffectiveSecurity() == "tls" {
 			noImport := req.Certificate == (CertImportRequest{})

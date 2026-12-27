@@ -40,6 +40,9 @@ type Options struct {
 	WithoutGeoAssets  bool
 	SysctlPath        string
 	DNSLogPath        string
+
+	UnboundDefaultPath string
+	SkipBootstrap      bool
 }
 
 func DefaultOptions() Options {
@@ -73,6 +76,7 @@ func (o Options) defaults() (Options, error) {
 		{&o.NginxConfPath, "/etc/nginx/conf.d/nginx-vey.conf"}, {&o.NginxSiteDir, "/var/www/vey"},
 		{&o.SystemdDir, "/etc/systemd/system"}, {&o.OpenRCDir, "/etc/init.d"}, {&o.SysctlDir, "/etc/sysctl.d"},
 		{&o.UnboundConfPath, "/etc/unbound/unbound.conf.d/unbound-vey.conf"},
+		{&o.UnboundDefaultPath, "/etc/default/unbound"},
 		{&o.DNSLogPath, o.EtcDir + "/mosdns.log"}, {&o.StatePath, o.EtcDir + "/state.json"}, {&o.VeyPath, "/usr/local/bin/vey"},
 		{&o.XrayPath, "/usr/local/bin/xray"}, {&o.MosdnsPath, "/usr/local/bin/mosdns"},
 		{&o.NFTPath, "/usr/sbin/nft"}, {&o.IPPath, "/usr/sbin/ip"}, {&o.TCPath, "/usr/sbin/tc"},

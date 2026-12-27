@@ -36,9 +36,9 @@ func cliFixture(t *testing.T) (*app.App, string) {
 		t.Fatal(err)
 	}
 	return &app.App{
-		Version: version, Opts: render.Options{EtcDir: base + "/etc", SystemdDir: base + "/systemd",
+		Version: version, Opts: render.Options{SkipBootstrap: true, EtcDir: base + "/etc", SystemdDir: base + "/systemd",
 			SysctlDir: base + "/sysctl", NginxConfPath: base + "/nginx.conf",
-			UnboundConfPath: base + "/unbound.conf", NginxSiteDir: base + "/www"},
+			UnboundConfPath: base + "/unbound.conf", UnboundDefaultPath: base + "/unbound", NginxSiteDir: base + "/www"},
 		Txn: txn.Manager{StatePath: base + "/state.json", StatePrevPath: base + "/state.prev.json",
 			TxnDir: base + "/txn", LockPath: base + "/txn/lock"},
 		Dialer: func(context.Context, string) (net.Conn, error) { return nil, errors.New(cliUUID) },
@@ -49,6 +49,52 @@ func cli(a *app.App, args ...string) (string, error) {
 	var out bytes.Buffer
 	err := runCLI(context.Background(), a, strings.NewReader("Q\n"), &out, false, args)
 	return out.String(), err
+}
+
+func TestCLIInteractiveSetupDispatch(t *testing.T) {
+	a, dir := cliFixture(t)
+	ctx := context.Background()
+	var out bytes.Buffer
+	run := func(isTTY bool, input string, args ...string) error {
+		out.Reset()
+		return runCLI(ctx, a, strings.NewReader(input), &out, isTTY, args)
+	}
+	if err := run(true, "q\n"); err != nil || !strings.Contains(out.String(), "VEY SETUP") {
+		t.Fatalf("bare terminal invocation did not enter setup: %v", err)
+	}
+	if err := run(false, "q\n"); err != nil || out.String() != help {
+		t.Fatalf("bare piped invocation did not print help: %v", err)
+	}
+	if err := run(false, "", "install", "server"); err == nil || out.Len() != 0 {
+		t.Fatal("piped server install did not fail without prompting")
+	}
+	if err := run(true, "", "install", "server", "--help"); err != nil ||
+		!strings.Contains(out.String(), "-domain") || strings.Contains(out.String(), "域名 >") {
+		t.Fatalf("flagged install did not use non-interactive flag parsing: %v", err)
+	}
+	chainPath, keyPath := cliCertificate(t, dir)
+	if err := run(true, "home.example\n\n\n\n\n1\n"+chainPath+"\n"+keyPath+"\n",
+		"install", "server"); err != nil || !strings.Contains(out.String(), "vey user share default") {
+		t.Fatalf("bare terminal install did not run the wizard: %v", err)
+	}
+	if err := run(false, "", "user", "share", "default"); err != nil || !strings.HasPrefix(out.String(), "vless://") {
+		t.Fatalf("wizard share hint is not a working CLI command: %v", err)
+	}
+}
+
+func TestCLIUninstallRequiresConfirmation(t *testing.T) {
+	a, _ := cliFixture(t)
+	ctx := context.Background()
+	var out bytes.Buffer
+	args := []string{"uninstall", "--keep-ssl"}
+	if err := runCLI(ctx, a, strings.NewReader("y\n"), &out, false, args); err == nil ||
+		!strings.Contains(err.Error(), "--yes") || out.Len() != 0 {
+		t.Fatal("piped uninstall did not require --yes")
+	}
+	if err := runCLI(ctx, a, strings.NewReader("n\n"), &out, true, args); err != nil ||
+		!strings.Contains(out.String(), "确认卸载") || strings.Contains(out.String(), "deployment uninstalled") {
+		t.Fatalf("terminal uninstall did not accept a negative confirmation: %v", err)
+	}
 }
 
 func series(t *testing.T, a *app.App, fields ...[]string) {

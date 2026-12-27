@@ -46,7 +46,7 @@ State
   menu                                 Open the terminal dashboard
 
 Management
-  user list|add|del|show
+  user list|add|del|show|share
   node list|add|import|use|rename|del|ping|speedtest
   node speedtest --bandwidth [tag] [--url <url>] [--socks <addr>]
   wanip [--json] [--direct-url <url>] [--proxy-url <url>] [--socks <addr>]
@@ -101,6 +101,7 @@ Rules
 
 Deployment
   install server|client|landing|relay [flags]        Initialize and activate a deployment
+  uninstall [--keep-ssl] [--yes]      Remove the deployment
   update [--file <path>] [--url <url>] [--sha256 <hex>]
   render --state <file> --out-dir <dir> [--cn-cache <file>]
                                        Render deployment files to a directory
@@ -187,6 +188,9 @@ func terminal(f *os.File) bool {
 
 func runCLI(ctx context.Context, a *app.App, in io.Reader, out io.Writer, isTTY bool, args []string) error {
 	if len(args) == 0 {
+		if isTTY {
+			return menu.Run(ctx, a, in, out, isTTY)
+		}
 		_, err := fmt.Fprint(out, help)
 		return err
 	}
@@ -254,7 +258,34 @@ func runCLI(ctx context.Context, a *app.App, in io.Reader, out io.Writer, isTTY 
 		}
 		return menu.Run(ctx, a, in, out, isTTY)
 	case "install":
+		if len(args) == 2 && isTTY {
+			switch args[1] {
+			case "server", "client", "landing", "relay":
+				return menu.InstallRole(ctx, a, in, out, isTTY, args[1])
+			}
+		}
 		return install(ctx, a, out, args[1:])
+	case "uninstall":
+		flags := commandFlags(out, "vey uninstall")
+		keepSSL := flags.Bool("keep-ssl", false, "preserve /etc/vey/ssl")
+		yes := flags.Bool("yes", false, "confirm removal")
+		if run, err := parseCommand(flags, args[1:]); !run {
+			return err
+		}
+		if !*yes {
+			if !isTTY {
+				return errors.New("non-interactive uninstall requires --yes")
+			}
+			confirmed, err := menu.ConfirmUninstall(ctx, in, out)
+			if err != nil || !confirmed {
+				return err
+			}
+		}
+		if err := a.Uninstall(ctx, *keepSSL); err != nil {
+			return err
+		}
+		fmt.Fprintln(out, "vey deployment uninstalled")
+		return nil
 	case "user":
 		return userCommand(ctx, a, out, args[1:])
 	case "node":
@@ -647,7 +678,7 @@ func install(ctx context.Context, a *app.App, out io.Writer, args []string) erro
 
 func userCommand(ctx context.Context, a *app.App, out io.Writer, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: vey user list|add <id> [uuid]|del <id>|show [id]")
+		return errors.New("usage: vey user list|add <id> [uuid]|del <id>|show [id]|share [id]")
 	}
 	switch args[0] {
 	case "list":
@@ -669,7 +700,7 @@ func userCommand(ctx context.Context, a *app.App, out io.Writer, args []string) 
 			return err
 		}
 		return a.UserDel(ctx, args[1])
-	case "show":
+	case "show", "share":
 		if err := count(args[1:], 0, 1); err != nil {
 			return err
 		}

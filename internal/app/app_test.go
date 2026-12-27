@@ -44,13 +44,32 @@ type fakeRunner struct {
 	mu            sync.Mutex
 	restarts      []string
 	stops         []string
+	disables      []string
+	reloads       []string
+	daemonReloads int
 	failOnce      bool
 	onXrayRestart func() error
 }
 
-func (r *fakeRunner) DaemonReload(context.Context) error    { return nil }
-func (r *fakeRunner) Enable(context.Context, string) error  { return nil }
-func (r *fakeRunner) Disable(context.Context, string) error { return nil }
+func (r *fakeRunner) DaemonReload(context.Context) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.daemonReloads++
+	return nil
+}
+func (r *fakeRunner) Enable(context.Context, string) error { return nil }
+func (r *fakeRunner) Disable(_ context.Context, name string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.disables = append(r.disables, name)
+	return nil
+}
+func (r *fakeRunner) Reload(_ context.Context, name string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.reloads = append(r.reloads, name)
+	return nil
+}
 func (r *fakeRunner) Stop(_ context.Context, name string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -79,10 +98,11 @@ func newApp(t *testing.T) (*App, *fakeRunner) {
 		t.Fatal(err)
 	}
 	r := &fakeRunner{}
-	a := &App{Version: "m3-test", Runner: r, Opts: render.Options{
+	a := &App{Version: "m3-test", Runner: r, Opts: render.Options{SkipBootstrap: true,
 		EtcDir: dir + "/etc", RunDir: "/run/vey", RulesDir: dir + "/rules",
 		SystemdDir: dir + "/systemd", SysctlDir: dir + "/sysctl",
 		NginxConfPath: dir + "/nginx.conf", NginxSiteDir: dir + "/www", UnboundConfPath: dir + "/unbound.conf",
+		UnboundDefaultPath: dir + "/unbound",
 	}, Txn: txn.Manager{StatePath: dir + "/state.json", StatePrevPath: dir + "/state.prev.json",
 		TxnDir: dir + "/txn", LockPath: dir + "/txn/lock"}}
 	return a, r
@@ -160,6 +180,170 @@ func TestInstallAndUserManagement(t *testing.T) {
 	}
 	if _, err := state.Load(a.Txn.StatePrevPath); err != nil {
 		t.Fatal("transaction did not retain the previous state")
+	}
+}
+
+func TestInstallPersistsExternalCertificatePair(t *testing.T) {
+	for _, role := range []string{"server", "landing"} {
+		t.Run(role, func(t *testing.T) {
+			a, _ := newApp(t)
+			ctx := context.Background()
+			chain, key, _ := forwardingCert(t, t.TempDir(), 30)
+			cfg := state.CertConfig{CertFile: chain, KeyFile: key}
+			var configPath string
+			var err error
+			switch role {
+			case "server":
+				err = a.InstallServer(ctx, InstallServerRequest{Config: state.ServerConfig{
+					Domain: "home.example", Port: 443, Path: "/xhttp", Cert: cfg,
+				}})
+				configPath = a.Opts.NginxConfPath
+			case "landing":
+				err = a.InstallLanding(ctx, InstallLandingRequest{Config: state.LandingConfig{
+					Domain: "home.example", ListenPort: 443, Cert: cfg,
+				}})
+				configPath = filepath.Join(a.Opts.EtcDir, "xray-landing.json")
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			dstChain := filepath.Join(a.Opts.EtcDir, "ssl", "fullchain.pem")
+			dstKey := filepath.Join(a.Opts.EtcDir, "ssl", "privkey.pem")
+			for _, pair := range []struct {
+				src, dst string
+				mode     os.FileMode
+			}{{chain, dstChain, 0644}, {key, dstKey, 0600}} {
+				info, err := os.Stat(pair.dst)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if info.Mode().Perm() != pair.mode || !bytes.Equal(read(t, pair.src), read(t, pair.dst)) {
+					t.Errorf("%s has incorrect contents or permissions", filepath.Base(pair.dst))
+				}
+				if err := os.Remove(pair.src); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := a.UserAdd(ctx, "guest", ""); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.Apply(ctx); err != nil {
+				t.Fatal(err)
+			}
+			st, err := state.Load(a.Txn.StatePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg := st.ActiveCertificate(); cfg == nil || cfg.CertFile != dstChain || cfg.KeyFile != dstKey {
+				t.Fatal("state does not record the managed certificate paths")
+			}
+			config := read(t, configPath)
+			if !bytes.Contains(config, []byte(dstChain)) || !bytes.Contains(config, []byte(dstKey)) {
+				t.Fatal("rendered config does not use the managed certificate paths")
+			}
+		})
+	}
+}
+
+func TestInstallServerRejectsMismatchedCertificatePair(t *testing.T) {
+	a, _ := newApp(t)
+	chain, _, _ := forwardingCert(t, t.TempDir(), 31)
+	_, key, _ := forwardingCert(t, t.TempDir(), 32)
+	err := a.InstallServer(context.Background(), InstallServerRequest{Config: state.ServerConfig{
+		Domain: "home.example", Port: 443, Path: "/xhttp",
+		Cert: state.CertConfig{CertFile: chain, KeyFile: key},
+	}})
+	if err == nil || !strings.Contains(err.Error(), "mismatched private key") {
+		t.Fatalf("expected a certificate mismatch error, got %v", err)
+	}
+	for _, path := range []string{a.Txn.StatePath, filepath.Join(a.Opts.EtcDir, "ssl"), a.Opts.UnboundDefaultPath} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("failed install modified %s", filepath.Base(path))
+		}
+	}
+}
+
+func TestUninstallManagedDeployment(t *testing.T) {
+	for _, row := range []struct {
+		name, defaults  string
+		keepSSL, openRC bool
+	}{
+		{"keep SSL", "# Managed by vey\nRESOLVCONF=false\n", true, false},
+		{"remove SSL and preserve vendor defaults", "RESOLVCONF=true\n# Managed by vey\n", false, false},
+		{"OpenRC", "", false, true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			a, runner := newApp(t)
+			dir := filepath.Dir(a.Opts.EtcDir)
+			a.Opts.RunDir = filepath.Join(dir, "run")
+			a.Opts.NFTPath = filepath.Join(dir, "missing-nft")
+			a.Opts.OpenRCDir = filepath.Join(dir, "openrc")
+			unitDir, units := a.Opts.SystemdDir, []string{"vey-xray.service", "vey-self-update.timer"}
+			if row.openRC {
+				a.Opts.InitSystem = "openrc"
+				unitDir, units = a.Opts.OpenRCDir, []string{"vey-xray"}
+			}
+			ssl := filepath.Join(a.Opts.EtcDir, "ssl", "privkey.pem")
+			paths := []string{
+				filepath.Join(a.Opts.EtcDir, "state.json"),
+				filepath.Join(a.Opts.RunDir, "socket"),
+				a.Opts.NginxConfPath,
+				filepath.Join(filepath.Dir(a.Opts.NginxConfPath), "nginx-vey-proxy.conf"),
+				a.Opts.UnboundConfPath,
+				filepath.Join(filepath.Dir(a.Opts.UnboundConfPath), "vey.conf"),
+				filepath.Join(a.Opts.SysctlDir, "99-vey-bbr.conf"),
+				filepath.Join(a.Opts.SysctlDir, "99-zz-vey-boot.conf"),
+			}
+			for _, unit := range units {
+				paths = append(paths, filepath.Join(unitDir, unit))
+			}
+			unrelated := []string{filepath.Join(unitDir, "other.service"), filepath.Join(a.Opts.SysctlDir, "99-other.conf"),
+				filepath.Join(dir, "apt", "sources.list"), filepath.Join(dir, "bin", "xray")}
+			for _, path := range append(append(slices.Clone(paths), unrelated...), ssl) {
+				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte("fixture"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if row.defaults != "" {
+				if err := os.WriteFile(a.Opts.UnboundDefaultPath, []byte(row.defaults), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := a.Uninstall(context.Background(), row.keepSSL); err != nil {
+				t.Fatal(err)
+			}
+			if row.keepSSL {
+				unrelated = append(unrelated, ssl)
+			} else {
+				paths = append(paths, a.Opts.EtcDir)
+			}
+			if row.defaults == "" || strings.HasPrefix(row.defaults, "# Managed by vey") {
+				paths = append(paths, a.Opts.UnboundDefaultPath)
+			} else if got := string(read(t, a.Opts.UnboundDefaultPath)); got != row.defaults {
+				t.Fatal("unmanaged Unbound defaults were changed")
+			}
+			for _, path := range paths {
+				if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("managed path was not removed: %s", path)
+				}
+			}
+			for _, path := range unrelated {
+				if string(read(t, path)) != "fixture" {
+					t.Errorf("preserved path was changed: %s", path)
+				}
+			}
+			wantUnits, wantDaemon := []string{"vey-self-update.timer", "vey-xray.service"}, 1
+			if row.openRC {
+				wantUnits, wantDaemon = []string{"vey-xray.service"}, 0
+			}
+			if !slices.Equal(runner.stops, wantUnits) || !slices.Equal(runner.disables, wantUnits) ||
+				!slices.Equal(runner.reloads, []string{"nginx.service"}) || runner.daemonReloads != wantDaemon {
+				t.Fatal("incorrect unit cleanup or reload")
+			}
+		})
 	}
 }
 
